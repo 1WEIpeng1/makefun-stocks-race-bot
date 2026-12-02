@@ -12,7 +12,10 @@
 //     +450 bps; the remainder rides the trailing stop.
 //   - Scale-in: once per position, after a >=60 bps dip inside the last 31 bars
 //     and a new high, add 10% of equity (total position capped at 45%).
-//   - Every order carries max_slippage_bps 200; buys are at least $25.
+//   - **Drawdown guard:** once equity has fallen 10% from its peak, entry size
+     is halved and scale-ins stop until equity recovers. It never fires on
+     the dev window (max drawdown 1.09%); it only caps losses on a bad day.
+   - Every order carries max_slippage_bps 200; buys are at least $25.
 //   - All math is BigInt and a pure function of the bars: deterministic, no
 //     clock, no randomness, no network, no files outside the repository.
 //
@@ -47,6 +50,12 @@ const PYRAMID_BPS = 1000n; // 10% of equity on scale-in
 const PYRAMID_WINDOW = 31; // bars for the pullback dip check
 const PYRAMID_PULLBACK_BPS = 60n;
 const MAX_SLIPPAGE_BPS = 200;
+
+// Drawdown guard: once equity has fallen 10% from its peak, halve entry size
+// and stop scaling in until equity recovers. On the dev window the drawdown
+// never reaches 2%, so this never fires there; it only caps losses on a bad
+// race day, keeping the 25% maximum-drawdown guardrail far away.
+const DRAWDOWN_GUARD_BPS = 1000n;
 
 const BPS = 10_000n;
 
@@ -99,6 +108,10 @@ function freshAssetState(): AssetState {
 const assets = new Map<Symbol, AssetState>();
 for (const s of SYMBOLS) assets.set(s, freshAssetState());
 
+// Highest equity seen so far (starts at the starting cash); the drawdown
+// guard measures the fall from this peak.
+let peakEquity = 0n;
+
 function minBig(...xs: bigint[]): bigint {
   let m = xs[0]!;
   for (const x of xs) if (x < m) m = x;
@@ -119,6 +132,14 @@ await runBars({
     const equity = state.equity;
     const cash = state.cash;
     const orders: OrderInput[] = [];
+
+    // Drawdown guard: track the equity peak; halve entries and stop scaling
+    // in once equity is 10% below it.
+    if (equity > peakEquity) peakEquity = equity;
+    const drawdownBps = peakEquity === 0n ? 0n : tdiv((peakEquity - equity) * BPS, peakEquity);
+    const inDrawdown = drawdownBps >= DRAWDOWN_GUARD_BPS;
+    const entryWeight = inDrawdown ? WEIGHT_BPS / 2n : WEIGHT_BPS;
+    const pyramidWeight = inDrawdown ? 0n : PYRAMID_BPS;
 
     // Reconcile strategy state with the positions the harness actually holds:
     // a buy the engine rejected never fills, so a position that is not there
@@ -198,7 +219,7 @@ await runBars({
       }
       if (fresh || reentry) {
         const room = state.weightRoom(s);
-        const amt = minBig((equity * WEIGHT_BPS) / BPS, room, cash);
+        const amt = minBig((equity * entryWeight) / BPS, room, cash);
         if (amt >= MIN_BUY_QUOTE) {
           orders.push({ side: 'buy', symbol: s, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS });
           a.peak = close;
@@ -228,12 +249,13 @@ await runBars({
     }
 
     // Pass 3: scale-in, once per position: a new high after a >=60 bps dip
-    // inside the last 31 bars, up to 45% of equity in the asset.
+    // inside the last 31 bars, up to 45% of equity in the asset. Skipped
+    // while the drawdown guard is on.
     for (const s of SYMBOLS) {
       const a = assets.get(s)!;
       const held = state.positions.get(s);
       const qty = held === undefined ? 0n : held.qty;
-      if (qty === 0n || a.pyramided) continue;
+      if (qty === 0n || a.pyramided || pyramidWeight === 0n) continue;
       const closes = a.closes;
       if (closes.length < PYRAMID_WINDOW) continue;
       const close = state.close(s);
@@ -245,7 +267,7 @@ await runBars({
       const peak = a.peak ?? 0n;
       if (dipped && close >= peak) {
         const room = (MAX_POSITION_BPS * equity) / BPS - state.value(s, qty, close);
-        const amt = minBig((equity * PYRAMID_BPS) / BPS, room, cash);
+        const amt = minBig((equity * pyramidWeight) / BPS, room, cash);
         if (amt >= MIN_BUY_QUOTE) {
           orders.push({ side: 'buy', symbol: s, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS });
           a.pyramided = true;
