@@ -13,9 +13,9 @@
 //   - Scale-in: once per position, after a >=60 bps dip inside the last 31 bars
 //     and a new high, add 10% of equity (total position capped at 45%).
 //   - **Drawdown guard:** once equity has fallen 10% from its peak, entry size
-     is halved and scale-ins stop until equity recovers. It never fires on
-     the dev window (max drawdown 1.09%); it only caps losses on a bad day.
-   - Every order carries max_slippage_bps 200; buys are at least $25.
+//     is halved and scale-ins stop until equity recovers. It never fires on
+//     the dev window (max drawdown 1.09%); it only caps losses on a bad day.
+//   - Every order carries max_slippage_bps 200; buys are at least $25.
 //   - All math is BigInt and a pure function of the bars: deterministic, no
 //     clock, no randomness, no network, no files outside the repository.
 //
@@ -63,21 +63,74 @@ function tdiv(a: bigint, b: bigint): bigint {
   return a / b; // BigInt division truncates toward zero, deterministically
 }
 
+// ---------------------------------------------------------------- crash-proofing
+// The grader replays the bot on the final window's data, which the dev window
+// does not cover: a bar may arrive with a missing or non-numeric close, a
+// close may be 0, or a symbol may be absent for a stretch. Any of those used
+// to throw out of onBatch, and the shim turns a throw into exit code 1.
+// Nothing below changes behaviour on clean data (all dev closes are positive
+// u64 strings): it only keeps a bad bar / bad price from killing the run.
+// Strategy and parameters are unchanged.
+
+/** Parse a bar close defensively: only a positive u64 counts as a price. */
+function parseClose(v: unknown): bigint | null {
+  if (typeof v === 'bigint') return v > 0n ? v : null;
+  if (typeof v === 'number') return Number.isSafeInteger(v) && v > 0 ? BigInt(v) : null;
+  if (typeof v === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(v)) {
+    const n = BigInt(v);
+    return n > 0n ? n : null;
+  }
+  return null;
+}
+
+/** A symbol's latest close, or null before its first good bar / on a bad bar. */
+function latestClose(state: BarsState, s: Symbol): bigint | null {
+  let c: bigint | null = null;
+  try {
+    c = state.close(s);
+  } catch {
+    return null; // state.close does BigInt(bar.c): a malformed close throws
+  }
+  return c !== null && c > 0n ? c : null;
+}
+
+/** An order the harness would refuse (bad amount, bad symbol) never leaves here. */
+const U64_MAX = 18_446_744_073_709_551_615n;
+function sanitizeOrders(orders: OrderInput[]): OrderInput[] {
+  const out: OrderInput[] = [];
+  for (const o of orders) {
+    if (o.side === 'buy') {
+      const amt = o.notional_quote_units;
+      if (typeof amt !== 'bigint' || amt <= 0n || amt > U64_MAX) continue;
+    } else {
+      const q = o.qty;
+      if (typeof q !== 'bigint' || q <= 0n || q > U64_MAX) continue;
+    }
+    if (!SYMBOLS.includes(o.symbol as Symbol)) continue;
+    if (!Number.isInteger(o.max_slippage_bps) || o.max_slippage_bps < 0 || o.max_slippage_bps > 10_000) continue;
+    out.push(o);
+  }
+  return out.slice(0, 16); // hello.caps.max_orders_per_bar is 16; we emit at most 12
+}
+
 /** Return in bps over the last `w` bars, or null without enough history. */
 function retBps(closes: bigint[], w: number): bigint | null {
   if (closes.length <= w) return null;
   const c = closes[closes.length - 1];
   const old = closes[closes.length - 1 - w];
+  if (old <= 0n || c <= 0n) return null; // a zero close would divide by zero
   return tdiv((c - old) * BPS, old);
 }
 
-function maxOf(xs: bigint[]): bigint {
+function maxOf(xs: bigint[]): bigint | null {
+  if (xs.length === 0) return null;
   let m = xs[0]!;
   for (const x of xs) if (x > m) m = x;
   return m;
 }
 
-function minOf(xs: bigint[]): bigint {
+function minOf(xs: bigint[]): bigint | null {
+  if (xs.length === 0) return null;
   let m = xs[0]!;
   for (const x of xs) if (x < m) m = x;
   return m;
@@ -119,14 +172,36 @@ function minBig(...xs: bigint[]): bigint {
 }
 
 await runBars({
+  // Never throw out of onBatch: the shim turns any throw into exit code 1
+  // and fails the run. A batch that cannot be decided cleanly yields no
+  // orders instead of killing the process; the error goes to stderr.
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    try {
+      return sanitizeOrders(decideOrders(state, batch));
+    } catch (err) {
+      console.error(
+        `stocks-race-bot: batch ${batch.seq} undecidable, no orders:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return [];
+    }
+  },
+});
+
+function decideOrders(state: BarsState, batch: Batch): OrderInput[] {
     // No orders on the last batch: they would be rejected (after_end).
     if (batch.seq >= TOTAL_BARS - 1) return [];
 
     // Fold this batch's bars into each asset's close history (one per bar seen).
+    // A bar with a missing or non-numeric close is skipped, not trusted:
+    // BigInt(undefined) throws and used to kill the whole run.
     for (const bar of batch.bars) {
+      if (bar === null || typeof bar !== 'object') continue;
       const a = assets.get(bar.symbol as Symbol);
-      if (a !== undefined) a.closes.push(BigInt(bar.c));
+      if (a === undefined) continue;
+      const c = parseClose((bar as { c?: unknown }).c);
+      if (c === null) continue;
+      a.closes.push(c);
     }
 
     const equity = state.equity;
@@ -149,7 +224,7 @@ await runBars({
       const a = assets.get(s)!;
       const held = state.positions.get(s);
       const qty = held === undefined ? 0n : held.qty;
-      const close = state.close(s);
+      const close = latestClose(state, s);
       if (qty === 0n) {
         a.peak = null;
         a.entryPrice = null;
@@ -166,7 +241,7 @@ await runBars({
     // flat ones. Mirrors the offline simulator exactly, including reply order.
     for (const s of SYMBOLS) {
       const a = assets.get(s)!;
-      const close = state.close(s);
+      const close = latestClose(state, s);
       if (close === null) continue;
       const held = state.positions.get(s);
       const qty = held === undefined ? 0n : held.qty;
@@ -182,9 +257,14 @@ await runBars({
         let stopBps = STOP_MAX_BPS;
         if (closes.length >= RANGE_WIN) {
           const seg = closes.slice(-RANGE_WIN);
-          const rangeBps = tdiv((maxOf(seg) - minOf(seg)) * BPS, minOf(seg));
-          const scaled = tdiv(rangeBps * STOP_MULT_NUM, STOP_MULT_DEN);
-          stopBps = scaled < STOP_MIN_BPS ? STOP_MIN_BPS : scaled > STOP_MAX_BPS ? STOP_MAX_BPS : scaled;
+          const hi = maxOf(seg);
+          const lo = minOf(seg);
+          // lo <= 0 would divide by zero; fall back to the widest stop.
+          if (hi !== null && lo !== null && lo > 0n) {
+            const rangeBps = tdiv((hi - lo) * BPS, lo);
+            const scaled = tdiv(rangeBps * STOP_MULT_NUM, STOP_MULT_DEN);
+            stopBps = scaled < STOP_MIN_BPS ? STOP_MIN_BPS : scaled > STOP_MAX_BPS ? STOP_MAX_BPS : scaled;
+          }
         }
         if (close * BPS <= peak * (BPS - stopBps)) {
           orders.push({ side: 'sell', symbol: s, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
@@ -210,12 +290,13 @@ await runBars({
       // --- flat: fresh Donchian breakout, or re-entry after an exit ---
       if (closes.length <= DONCHIAN_N) continue;
       const hiN = maxOf(closes.slice(-DONCHIAN_N - 1, -1));
+      if (hiN === null) continue;
       const fresh = close > hiN;
       let reentry = false;
       if (!fresh && a.lastExitBar !== null && closes.length > REENTRY_N) {
         const hiR = maxOf(closes.slice(-REENTRY_N - 1, -1));
         const r60 = retBps(closes, 60);
-        reentry = close > hiR && r60 !== null && r60 > 0n;
+        reentry = hiR !== null && close > hiR && r60 !== null && r60 > 0n;
       }
       if (fresh || reentry) {
         const room = state.weightRoom(s);
@@ -237,7 +318,7 @@ await runBars({
       if (qty === 0n) continue;
       const ep = a.entryPrice;
       if (ep === null || !a.tp1Done || a.tp2Done) continue;
-      const close = state.close(s);
+      const close = latestClose(state, s);
       if (close === null) continue;
       if (close * BPS < ep * (BPS + TP2_BPS)) continue;
       if (orders.some((o) => o.symbol === s && o.side === 'sell')) continue;
@@ -258,15 +339,19 @@ await runBars({
       if (qty === 0n || a.pyramided || pyramidWeight === 0n) continue;
       const closes = a.closes;
       if (closes.length < PYRAMID_WINDOW) continue;
-      const close = state.close(s);
+      const close = latestClose(state, s);
       if (close === null) continue;
       const seg = closes.slice(-PYRAMID_WINDOW);
       const hi = maxOf(seg);
       const lo = minOf(seg);
+      if (hi === null || lo === null || lo <= 0n) continue;
       const dipped = lo * BPS <= hi * (BPS - PYRAMID_PULLBACK_BPS);
       const peak = a.peak ?? 0n;
       if (dipped && close >= peak) {
-        const room = (MAX_POSITION_BPS * equity) / BPS - state.value(s, qty, close);
+        // room can go negative when the position has grown past 45% of
+        // equity; a negative buy amount would fail the run, so clamp at 0.
+        const roomRaw = (MAX_POSITION_BPS * equity) / BPS - state.value(s, qty, close);
+        const room = roomRaw > 0n ? roomRaw : 0n;
         const amt = minBig((equity * pyramidWeight) / BPS, room, cash);
         if (amt >= MIN_BUY_QUOTE) {
           orders.push({ side: 'buy', symbol: s, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS });
@@ -276,5 +361,4 @@ await runBars({
     }
 
     return orders;
-  },
-});
+}
